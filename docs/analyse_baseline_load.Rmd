@@ -1,0 +1,282 @@
+---
+title: "analyse_baseline_load.R — Script Documentation"
+subtitle: "GridWatch | BDA400 Assignment 1"
+author: "Mohamed Hamid"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float:
+      collapsed: false
+    number_sections: true
+    theme: cosmo
+    highlight: kate
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  eval    = FALSE,   # renders without requiring the dataset to be present
+  message = FALSE,
+  warning = FALSE,
+  comment = "#>"
+)
+```
+
+> **AI Assistance Declaration:** I used Claude (Anthropic) to suggest Markdown
+> formatting and R Markdown structure for this document. Prompts used: "Here's
+> my R script description. Suggest Markdown formatting and code block
+> examples."; "Add syntax highlighting and improve section organization (e.g.
+> \# Purpose, \#\# Inputs, \#\# Outputs)."; "Is the Markdown consistent with
+> RMarkdown best practices?" I verified the result by knitting this file in
+> RStudio and checking that the numbered sections, floating table of contents,
+> code folding and chunk highlighting all render as intended. All final
+> calculations are done by myself. I am responsible for the accuracy and
+> originality of this work.
+
+---
+
+# Purpose
+
+`analyse_baseline_load.R` separates a household's electricity consumption into
+two parts:
+
+- **baseline** — the load that never switches off
+- **discretionary** — everything above it
+
+It exists because those two parts respond to completely different
+interventions, and a monthly bill shows only their sum. Advice about running
+appliances off-peak can only ever affect the discretionary half. If a household's
+consumption is 64% baseline — as one household in the bundled dataset is — then
+behaviour change is addressing the smaller share of the problem, and the useful
+action is finding the appliance.
+
+The script's job is to make that distinction measurable per household, so that
+efficiency effort can be aimed at the homes where it will pay back.
+
+---
+
+# Inputs
+
+## Data file
+
+`data/meter_readings_synthetic.csv`, one row per household-hour.
+
+| Column         | Type      | Required | Notes                                    |
+|----------------|-----------|----------|------------------------------------------|
+| `reading_id`   | integer   | yes      | Unique per reading                       |
+| `household_id` | character | yes      | e.g. `"H019"`                            |
+| `timestamp`    | datetime  | yes      | Hour start, `%Y-%m-%d %H:%M:%S`          |
+| `kwh`          | numeric   | yes      | Blank when the meter did not transmit    |
+| `tariff_band`  | character | no       | `"Peak"` / `"OffPeak"`; not yet used     |
+
+The dataset is **synthetic**: 60 households × 30 days × 24 hours = 43,200 rows,
+of which 248 have no `kwh` value. No real household or customer data is
+involved.
+
+## Function arguments
+
+| Argument          | Type      | Default    | Effect                                       |
+|-------------------|-----------|------------|----------------------------------------------|
+| `data_path`       | string    | see above  | Location of the CSV                          |
+| `overnight_hours` | integer   | `1:4`      | Hours assumed to be inactive                 |
+| `statistic`       | string    | `"median"` | How the overnight readings are summarised    |
+| `min_readings`    | integer   | `500`      | Minimum data for a household to be ranked    |
+
+## Dependencies
+
+```{r deps}
+install.packages(c("dplyr", "ggplot2", "lubridate", "readr"))
+```
+
+R >= 4.1 is required, because the script uses the native `|>` pipe.
+
+---
+
+# Outputs
+
+`run_baseline_analysis()` prints a report and invisibly returns a list.
+
+| Element         | Class      | Contents                                          |
+|-----------------|------------|---------------------------------------------------|
+| `readings`      | tibble     | Every row, with `reading_hour` and `reading_date`  |
+| `baselines`     | tibble     | `household_id`, `baseline_kw`, `n_overnight`       |
+| `by_household`  | tibble     | Ranked worst-first by baseline share               |
+| `fleet_summary` | data.frame | One row of totals across all households            |
+
+---
+
+# Usage
+
+## Full pipeline
+
+```{r usage-full}
+source("R/analyse_baseline_load.R")
+
+report <- run_baseline_analysis("data/meter_readings_synthetic.csv")
+
+report$fleet_summary
+head(report$by_household, 5)
+```
+
+## Step by step
+
+```{r usage-steps}
+readings  <- load_meter_readings("data/meter_readings_synthetic.csv")
+baselines <- estimate_baseline(readings, overnight_hours = 1:4)
+split     <- split_consumption(readings, baselines)
+ranked    <- rank_by_baseline_share(split, min_readings = 500)
+```
+
+## Comparing the two estimators
+
+```{r usage-compare}
+med <- run_baseline_analysis(statistic = "median")
+min <- run_baseline_analysis(statistic = "min")
+
+c(median = med$fleet_summary$baseline_share,
+  min    = min$fleet_summary$baseline_share)
+#> median   min
+#>   24.3  14.7
+```
+
+---
+
+# Function reference
+
+## `load_meter_readings(data_path)`
+
+```{r ref-load}
+readings <- load_meter_readings("data/meter_readings_synthetic.csv")
+```
+
+Column types are declared rather than inferred. `readr` guesses from the first
+1,000 rows; `household_id` values such as `"H019"` are safe either way, but an
+all-numeric identifier would be read as a number and silently lose its leading
+zero.
+
+## `estimate_baseline(readings, overnight_hours, statistic)`
+
+```{r ref-baseline}
+baselines <- estimate_baseline(readings, overnight_hours = 1:4)
+head(baselines)
+```
+
+The single most important choice in this script is `statistic = "median"`. See
+[Design decisions](#design-decisions) below.
+
+## `split_consumption(readings, baselines)`
+
+```{r ref-split}
+split <- split_consumption(readings, baselines)
+```
+
+Baseline is projected across the number of readings a household **actually
+has**, not across the calendar period. A household whose meter dropped out for a
+day is not credited with baseline consumption during hours it never reported.
+
+## `rank_by_baseline_share(split, min_readings)`
+
+```{r ref-rank}
+rank_by_baseline_share(split, min_readings = 500)
+```
+
+`min_readings` keeps under-sampled households out of the ranking while leaving
+them in the fleet totals. Without it, a household with twelve readings could top
+the list on noise.
+
+---
+
+# Worked example
+
+```{r worked, eval=FALSE}
+report <- run_baseline_analysis()
+```
+
+```
+=== GridWatch: baseline load report ===
+Rows in file        : 43,200
+Readings analysed   : 42,952   ( 248 excluded, no kwh value )
+Households          : 60
+Baseline window     : 01:00-04:59, median
+
+Total consumption   : 39,381.5 kWh
+Baseline component  : 9,557.9 kWh  ( 24.3% )
+
+Top five households by baseline share:
+ household_id total_kwh baseline_kw baseline_kwh baseline_share
+         H019     961.2       0.861        614.9           64.0
+         H041     871.3       0.709        508.1           58.3
+         H045     833.4       0.639        457.8           54.9
+         H012     837.4       0.624        445.8           53.2
+         H008    1023.6       0.759        541.1           52.9
+
+Median household baseline share : 17.2%
+Households above 25%            : 9 of 60
+```
+
+**Interpretation.** The fleet median is 17.2%, so H019 at 64% is not a slightly
+worse version of an ordinary home. It draws 0.861 kW continuously — roughly a
+small fridge-freezer running at full duty — every hour of every day, including
+the 6,000 hours a year when nobody is home. Nine of the sixty households sit
+above 25%. Those nine are the entire target list.
+
+---
+
+# Design decisions {#design-decisions}
+
+## Median, not minimum
+
+The minimum overnight reading is the obvious estimator of an always-on load, and
+it is biased. One under-reporting hour, or a single genuinely quiet night, pulls
+the minimum down and understates the baseline for the whole period. The median
+requires half the overnight readings to be low before it shifts.
+
+The size of that bias on this dataset is not marginal:
+
+| Estimator | Fleet baseline | Share of consumption |
+|-----------|----------------|----------------------|
+| `median`  | 9,557.9 kWh    | 24.3%                |
+| `min`     | 5,800.2 kWh    | 14.7%                |
+
+Nearly ten percentage points, and in the direction that makes the problem look
+smaller than it is. Both are available so the difference can be shown rather
+than asserted.
+
+## Missing readings are excluded, never zero-filled
+
+A meter that failed to transmit did not measure zero consumption. Treating a
+blank as a zero would drag every affected household's baseline downward. Each
+run reports the number excluded — 248 of 43,200 here, 0.6% — so a reader can
+judge whether that exclusion is material.
+
+## The overnight window is an argument
+
+`overnight_hours = 1:4` encodes an assumption about human behaviour, not a fact
+about electricity. A night-shift household is active at 3am, and GridWatch will
+read that genuine activity as baseline and overstate it. Meter data alone cannot
+detect this, so the honest response is to expose the assumption as a parameter
+and state it here rather than bury it as a constant.
+
+---
+
+# Limitations
+
+- **Baseline is not waste.** A medical device or a well-used freezer is
+  always-on and entirely justified. This script says where to look, not what
+  was found.
+- **Shift workers break the core assumption**, as above.
+- **`tariff_band` is loaded but unused.** Costing the baseline at the actual
+  tariff — always-on load is billed at peak rates too — is the obvious next
+  step.
+- **The data is synthetic.** The patterns are the ones I generated, and nothing
+  here is evidence about real households.
+
+---
+
+# Session information
+
+```{r session, eval=FALSE}
+sessionInfo()
+```
